@@ -1,12 +1,14 @@
-"""Uso: python scripts/extra/mercati.py tecnici|stagionalita
+"""Uso: python scripts/extra/mercati.py tecnici|stagionalita|stagionalita_giorni
 tecnici      -> data/technicals.json   (RSI 14, stocastico, medie mobili, MACD, sintesi tecnica)
 stagionalita -> data/seasonality.json  (percorso medio annuale e tabella mensile su 1/3/5/10/15 anni)
+stagionalita_giorni -> data/sd_<MERCATO>.json (+ data/sd_meta.json): % di anni in rialzo e rendimento medio
+               per ogni giorno del calendario e per ogni settimana ISO, su 3/5/10/15 anni e anni elettorali USA
 Indicatori calcolati da DemafranzFX su chiusure giornaliere pubbliche."""
-import sys, time
+import sys, time, json, os, hashlib
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime, timezone
 from statistics import mean, median
-from comune import MERCATI, prezzi, write, now_iso, r2
+from comune import MERCATI, prezzi, write, now_iso, r2, http_json, ROOT
 
 MESI = ["Gen", "Feb", "Mar", "Apr", "Mag", "Giu", "Lug", "Ago", "Set", "Ott", "Nov", "Dic"]
 FONTE = "Elaborazione DemafranzFX su prezzi giornalieri di chiusura"
@@ -183,5 +185,128 @@ def stagionalita():
     print("stagionalita:", len(out), "errori:", err)
 
 
+# ---------------- stagionalita giornaliera e settimanale ----------------
+# Per ogni giorno del calendario (366, con il 29 febbraio) e per ogni settimana ISO (1-53):
+#   % di anni in cui quel giorno/quella settimana e' chiuso in rialzo, rendimento medio, numero di casi.
+# Finestre "ultimi N anni" = N anni solari che finiscono con l'ultimo anno in cui quel giorno e' gia' passato.
+# Un anno conta solo se quel giorno ha avuto una seduta (nel weekend e nei festivi il caso non esiste: n < N).
+# "el" = anni elettorali USA (elezioni presidenziali: 2000, 2004, ... ) su tutto lo storico disponibile.
+SD_PER = ("3", "5", "10", "15", "el")
+SD_VER = 1
+SD_START = 946684800  # 2000-01-01: storico giornaliero di ~26 anni dove la fonte lo ha
+
+
+def prezzi_lungo(sym):
+    """Chiusure giornaliere dal 2000 (interval=1d anche oltre i 20 anni)."""
+    import urllib.parse
+    host = "query1" if hash(sym) % 2 else "query2"
+    url = (f"https://{host}.finance.yahoo.com/v8/finance/chart/" + urllib.parse.quote(sym)
+           + f"?period1={SD_START}&period2={int(time.time()) + 86400}&interval=1d&includeAdjustedClose=false")
+    d = http_json(url)["chart"]["result"][0]
+    q, off = d["indicators"]["quote"][0], d["meta"].get("gmtoffset", 0)
+    rows = {}
+    for i, t in enumerate(d.get("timestamp") or []):
+        c = q["close"][i]
+        if c is None or c <= 0:
+            continue
+        rows[datetime.fromtimestamp(t + off, timezone.utc).strftime("%Y-%m-%d")] = c
+    return [(k, rows[k]) for k in sorted(rows)]
+
+
+def _stat(vals):
+    n = len(vals)
+    if not n:
+        return [-1, 0, 0]
+    return [round(100 * sum(1 for v in vals if v > 0) / n), round(sum(vals) / n * 100, 2), n]
+
+
+def _ref_year(m, d, ly, last_date):
+    """Ultimo anno in cui il giorno m/d e' gia' passato (il 29 febbraio solo negli anni bisestili)."""
+    y = ly
+    while True:
+        try:
+            if date(y, m, d) <= last_date: return y
+        except ValueError:
+            pass
+        y -= 1
+
+
+def sd_calcola(rows):
+    """rows = [(YYYY-MM-DD, close)] -> dict con d (366 giorni) e w (53 settimane) per periodo."""
+    ds = [(date.fromisoformat(d), c) for d, c in rows]
+    last_date, first_date = ds[-1][0], ds[0][0]
+    ret = {ds[i][0]: ds[i][1] / ds[i - 1][1] - 1 for i in range(1, len(ds))}
+    # settimane ISO: chiusura dell'ultimo giorno di borsa della settimana
+    wk_close = {}
+    for dt, c in ds:
+        iy, iw, _ = dt.isocalendar()
+        wk_close[(iy, iw)] = c
+    wk_keys = sorted(wk_close)
+    wret = {wk_keys[i]: wk_close[wk_keys[i]] / wk_close[wk_keys[i - 1]] - 1 for i in range(1, len(wk_keys))}
+    last_wk = last_date.isocalendar()[:2]
+    ly, fy = last_date.year, first_date.year
+    ys = ly - fy  # anni interi di storico (l'anno iniziale e quello corrente sono parziali)
+    avail = [w for w in SD_PER if w == "el" or ys >= int(w)]
+    out_d, out_w = {w: [] for w in avail}, {w: [] for w in avail}
+    ref = date(2000, 1, 1)
+    for k in range(366):
+        dd = date.fromordinal(ref.toordinal() + k)
+        m, dm_ = dd.month, dd.day
+        ref_y = _ref_year(m, dm_, ly, last_date)
+        for w in avail:
+            yrs = [y for y in range(fy, ref_y + 1) if y % 4 == 0] if w == "el" else list(range(ref_y - int(w) + 1, ref_y + 1))
+            vals = []
+            for y in yrs:
+                try: r = ret.get(date(y, m, dm_))
+                except ValueError: r = None
+                if r is not None: vals.append(r)
+            out_d[w] += _stat(vals)
+    for wn in range(1, 54):
+        ref_y = None
+        for y in range(ly, fy - 1, -1):
+            if (y, wn) in wret and (y, wn) < last_wk:
+                ref_y = y; break
+        for w in avail:
+            if ref_y is None: out_w[w] += [-1, 0, 0]; continue
+            yrs = [y for y in range(fy, ref_y + 1) if y % 4 == 0] if w == "el" else list(range(ref_y - int(w) + 1, ref_y + 1))
+            vals = [wret[(y, wn)] for y in yrs if (y, wn) in wret and (y, wn) < last_wk]
+            out_w[w] += _stat(vals)
+    return {"p": avail, "d": out_d, "w": out_w, "last": last_date.isoformat(), "from": first_date.isoformat(), "ys": ys}
+
+
+def stagionalita_giorni():
+    meta_p = os.path.join(ROOT, "data", "sd_meta.json")
+    try:
+        with open(meta_p) as f: old = json.load(f)
+    except Exception:
+        old = {}
+    lic = hashlib.sha256(open(os.path.join(ROOT, "licenses.json"), "rb").read()).hexdigest()[:16]
+    same_cfg = old.get("v") == SD_VER and old.get("lic") == lic
+    meta, err, done = {"v": SD_VER, "lic": lic, "last": {}}, [], 0
+    for mid, nome, grp, sym in MERCATI:
+        try:
+            rows = prezzi_lungo(sym)
+            if len(rows) < 300 * 5:
+                raise ValueError("storico giornaliero troppo breve")
+            r = sd_calcola(rows)
+            meta["last"][mid] = r["last"]
+            fp = os.path.join(ROOT, "data", f"sd_{mid}.json")
+            if same_cfg and old.get("last", {}).get(mid) == r["last"] and os.path.exists(fp):
+                print("invariato", mid, r["last"]); done += 1; continue
+            write(f"sd_{mid}", {"updated": now_iso(), "fonte": FONTE + " (storico giornaliero dal 2000, dove disponibile)",
+                                "id": mid, "name": nome, "grp": grp, "v": SD_VER, **r,
+                                "nota": "Per ogni giorno/settimana: % di anni chiusi in rialzo, rendimento medio e numero di casi (stagionalità giornaliera). "
+                                        "Nei weekend e nei festivi manca la seduta, quindi i casi possono essere meno degli anni. Dato storico, non previsione."})
+            done += 1
+        except Exception as e:
+            err.append(f"{mid}: {e}")
+            if mid in old.get("last", {}): meta["last"][mid] = old["last"][mid]
+        time.sleep(0.8)
+    if done < len(MERCATI) // 2:
+        raise SystemExit("stagionalita_giorni: troppe fonti non disponibili " + "; ".join(err))
+    with open(meta_p, "w") as f: json.dump({**meta, "updated": now_iso(), "errors": err}, f, separators=(",", ":"))
+    print("stagionalita_giorni:", done, "mercati, errori:", err)
+
+
 if __name__ == "__main__":
-    {"tecnici": tecnici, "stagionalita": stagionalita}[sys.argv[1]]()
+    {"tecnici": tecnici, "stagionalita": stagionalita, "stagionalita_giorni": stagionalita_giorni}[sys.argv[1]]()

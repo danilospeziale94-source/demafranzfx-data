@@ -5,7 +5,7 @@ Ogni workflow scrive un solo file in data/, cifrato con scripts/dfx_crypto.py (s
 | Workflow | Script | File | Orari (UTC) | Fonte |
 |---|---|---|---|---|
 | extra-tecnici.yml | mercati.py tecnici | data/technicals.json | ogni ora lun-ven, 2 volte sab-dom | prezzi giornalieri (endpoint chart pubblico) |
-| extra-stagionalita.yml | mercati.py stagionalita | data/seasonality.json | 04:40 ogni giorno | prezzi giornalieri, 20 anni |
+| extra-stagionalita.yml | mercati.py stagionalita + stagionalita_giorni | data/seasonality.json + data/sd_<MERCATO>.json (+ sd_meta.json) | 04:40 ogni giorno | prezzi giornalieri, 20 anni (mensile) e dal 2000 (giorni/settimane) |
 | extra-cot-indice.yml | cot_indice.py | data/cot_index.json | venerdi sera + lun/mar/mer 12:07 | CFTC publicreporting (Legacy futures) |
 | extra-insider.yml | insider.py | data/insiders.json | ogni ora lun-ven, ogni 4 ore sab-dom | SEC EDGAR Form 4 |
 | extra-congresso.yml | congresso.py | data/congress.json | 06:50, 12:50, 18:50 | Clerk of the House + specchio PTR Senato |

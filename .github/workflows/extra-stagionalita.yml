@@ -1,6 +1,6 @@
 name: Extra - Stagionalita
 # Sezione aggiuntiva DemafranzFX: workflow separato, non tocca i workflow esistenti (Sentiment, News, COT, Live, Ricifra, APK).
-# Scrive SOLO data/seasonality.json, cifrato con scripts/dfx_crypto.py come gli altri dati.
+# Scrive SOLO data/seasonality.json e data/sd_*.json (stagionalita' giornaliera/settimanale per mercato), cifrati con scripts/dfx_crypto.py come gli altri dati.
 on:
   schedule:
     - cron: '40 4 * * *'
@@ -21,10 +21,13 @@ jobs:
           python-version: "3.12"
       - run: pip install -q cryptography==43.0.3
       - run: python scripts/extra/mercati.py stagionalita
+      - name: Stagionalita giornaliera e settimanale
+        continue-on-error: true
+        run: python scripts/extra/mercati.py stagionalita_giorni
       - name: Commit
         run: |
           git config user.name "dfx-bot"; git config user.email "dfx-bot@users.noreply.github.com"
-          git add data/seasonality.json
+          git add data/seasonality.json data/sd_*.json
           git diff --cached --quiet && { echo "nessuna modifica"; exit 0; }
           git commit -m "dati: seasonality $(date -u +%FT%TZ)"
           for i in 1 2 3 4 5; do git pull --rebase -X theirs origin main && git push && exit 0; sleep $((RANDOM % 10 + 3)); done; exit 1
